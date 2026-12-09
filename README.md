@@ -274,7 +274,7 @@ What to know about events:
 - Report the reads and listings, not only the writes.
 - `metadata` holds up to 16 short labels, never contents. The detectors read ten of them when sent, typed as `RadarEventLabels`: `refused`, `error_code`, `dry_run`, `read_scope`, `attribute`, `source_ip`, `session`, `user_agent`, `sign_in` and `disables`. What each tells Radar is in the [quickstart](https://overwing.ai/radar/quickstart.md). Other labels of your own go beside them.
 
-Every Radar call needs a key, and fails with an `OverwingError` before any request when there is none. A key of scope `swarm` can call `sendEvents` and the four connector senders and nothing else, so it is the one to put in the infrastructure you are watching. `reportResponse` takes a key of scope `respond`, which can do nothing else, or `full`. The rest needs a key of scope `full`.
+Every Radar call needs a key, and fails with an `OverwingError` before any request when there is none. A key of scope `swarm` can call `sendEvents` and the four connector senders and nothing else, so it is the one to put in the infrastructure you are watching. `reportResponse` takes a key of scope `respond`, which can do nothing else, or `full`. A key of scope `radar_read` can call `status`, `listIncidents`, `getIncident`, `listResponses` and `listSurfaces` and change nothing: it is the one to give an agent that only reads what Radar found. It cannot read the settings or the decoys. The rest needs a key of scope `full`.
 
 ### What an incident recommends
 
