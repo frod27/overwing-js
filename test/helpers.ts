@@ -23,7 +23,8 @@ export function scriptedFetch(responses: Array<{ status: number; body: unknown; 
     calls.push({ url: String(url), init: init ?? {} });
     const r = responses[Math.min(i, responses.length - 1)]!;
     i += 1;
-    return new Response(JSON.stringify(r.body), { status: r.status, headers: { "content-type": "application/json", ...(r.headers ?? {}) } });
+    // A 204 has no body, and a Response refuses to be built with one.
+    return new Response(r.status === 204 ? null : JSON.stringify(r.body), { status: r.status, headers: { "content-type": "application/json", ...(r.headers ?? {}) } });
   }) as typeof fetch;
   return { fetch: f, calls };
 }

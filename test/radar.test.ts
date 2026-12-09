@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { describe, it } from "node:test";
-import { Overwing, OverwingError, Radar, verifyRadarWebhook } from "../dist/index.js";
+import { Overwing, OverwingError, Radar, isRadarConnectorWebhook, isRadarIncidentWebhook, isRadarWebhook, verifyRadarWebhook } from "../dist/index.js";
+import type { RadarWebhook } from "../dist/index.js";
 import type { Call } from "./helpers.ts";
 import { scriptedFetch } from "./helpers.ts";
 
@@ -16,9 +17,19 @@ const incident = {
   enforced: false, responses: [], contained_in_seconds: null, url: `${BASE}/dashboard/swarm/incidents/${INCIDENT_ID}`,
 };
 const decoy = { id: DECOY_ID, kind: "artifact", surface_id: "scratch-bucket", artifact_id: "notes/handover-2026.md", content_hash: "sha256:41bd77aa", label: null, created_at: "2026-11-20T12:00:00.000Z", retired_at: null };
+/** The API's defaults, section for section. */
 const thresholds = {
-  windowMinutes: 30, decoyTouch: { enabled: true }, sweep: { enabled: true, minArtifacts: 20, windowSeconds: 60, exemptActors: [] }, convergence: { enabled: true, minActors: 3, windowSeconds: 600 },
-  relayChain: { enabled: true, minActors: 3, minLength: 3 }, coldStart: { enabled: true, minActors: 5, burstSeconds: 120, newWithinSeconds: 600 }, incident: { mergeWindowSeconds: 1800, quietCloseSeconds: 1800 }, response: { enabled: false, minSeverity: "critical" },
+  windowMinutes: 30, decoyTouch: { enabled: true }, frameworkFingerprint: { enabled: true },
+  sweep: { enabled: true, minArtifacts: 20, windowSeconds: 60, exemptActors: [], prefixWeight: 2, slowArtifacts: 150 },
+  denialBurst: { enabled: true, minDenied: 10, windowSeconds: 60, exemptActors: [] }, defenseDisabled: { enabled: true, exemptActors: [] },
+  credentialSpray: { enabled: true, minIdentities: 5, windowSeconds: 600, exemptSources: [] },
+  accountGuessing: { enabled: true, minRefused: 10, slowRefused: 30, minPushes: 3, windowSeconds: 600, exemptSources: [] },
+  sharedSource: { enabled: true, minIdentities: 3, windowSeconds: 600, exemptSources: [] },
+  toolMix: { enabled: false, minFamilies: 3, minRequests: 20, windowSeconds: 60, exemptSources: [] },
+  convergence: { enabled: true, minActors: 3, windowSeconds: 600 }, relayChain: { enabled: true, minActors: 3, minLength: 3 }, coldStart: { enabled: true, minActors: 5, burstSeconds: 120, newWithinSeconds: 600 },
+  incident: { mergeWindowSeconds: 1800, quietCloseSeconds: 1800, exemptSources: [] },
+  longLook: { enabled: true, windowHours: 48, everyMinutes: 60, secretArtifacts: 25, deniedCalls: 25, refusedSignIns: 50, sprayIdentities: 15 },
+  feedWatch: { enabled: true, quietHours: 24 }, response: { enabled: false, minSeverity: "critical", evidence: "observed" },
 };
 
 function radarWith(responses: Parameters<typeof scriptedFetch>[0]): { radar: Radar; calls: Call[] } {
@@ -38,7 +49,11 @@ function sent(call: Call | undefined, method: string, path: string, body?: unkno
 
 describe("Radar client", () => {
   it("reads the account's status", async () => {
-    const body = { product: "Overwing Radar", events_this_month: 12, monthly_allowance: 10_000, monitoring: { active: false, status: "none", current_period_end: null, cancel_at_period_end: false }, pricing: { drill_usd: 99, monitoring_monthly_usd: 199, free_monthly_events: 10_000, monitoring_monthly_events: 10_000_000 }, limits: { events_per_request: 500, request_bytes: 1_000_000, requests_per_minute: 120, retention_days: 30, surfaces: 200, decoys: 500 } };
+    const connectors = [
+      { connector: "aws", last_delivery_at: "2026-11-20T11:58:00.000Z", deliveries_counted: 5, quiet: false, quiet_after_hours: 24, notice: null, notice_tries: 0 },
+      { connector: "okta", last_delivery_at: "2026-11-17T18:00:00.000Z", deliveries_counted: 5, quiet: true, quiet_after_hours: 66.9, notice: "undelivered", notice_tries: 2 },
+    ];
+    const body = { product: "Overwing Radar", events_this_month: 12, monthly_allowance: 10_000, monitoring: { active: false, status: "none", current_period_end: null, cancel_at_period_end: false }, pricing: { drill_usd: 99, monitoring_monthly_usd: 199, free_monthly_events: 10_000, monitoring_monthly_events: 10_000_000 }, feed_watch: { enabled: true, quiet_hours: 24 }, connectors, limits: { events_per_request: 500, request_bytes: 1_000_000, requests_per_minute: 120, retention_days: 30, surfaces: 200, decoys: 500 } };
     const { radar, calls } = radarWith([{ status: 200, body }]);
     const status = await radar.status();
     assert.equal(status.events_this_month, 12);
@@ -46,19 +61,42 @@ describe("Radar client", () => {
     sent(calls[0], "GET", "/api/v1/swarm");
   });
 
+  it("reads the connectors that have delivered, and the watch's setting, from the status", async () => {
+    const quiet = { connector: "okta", last_delivery_at: "2026-11-17T18:00:00.000Z", deliveries_counted: 5, quiet: true, quiet_after_hours: 66.9, notice: "undelivered", notice_tries: 2 };
+    const { radar } = radarWith([{ status: 200, body: { product: "Overwing Radar", events_this_month: 0, monthly_allowance: null, monitoring: { active: true, status: "active", current_period_end: null, cancel_at_period_end: false }, pricing: { drill_usd: null, monitoring_monthly_usd: null, free_monthly_events: 10_000, monitoring_monthly_events: 10_000_000 }, feed_watch: { enabled: true, quiet_hours: 48 }, connectors: [quiet], limits: { events_per_request: 500, request_bytes: 1_000_000, requests_per_minute: 120, retention_days: 30, surfaces: 200, decoys: 500 } } }]);
+    const status = await radar.status();
+    assert.deepEqual(status.feed_watch, { enabled: true, quiet_hours: 48 });
+    assert.equal(status.connectors.length, 1);
+    const okta = status.connectors[0]!;
+    assert.equal(okta.connector, "okta");
+    assert.equal(okta.quiet, true);
+    assert.equal(okta.quiet_after_hours, 66.9);
+    assert.equal(okta.notice, "undelivered");
+    assert.equal(okta.notice_tries, 2);
+  });
+
   it("sends events under the API's snake_case names, with a Date as an ISO time", async () => {
-    const { radar, calls } = radarWith([{ status: 202, body: { accepted: 2, duplicates: 0, drill_id: null } }]);
+    const { radar, calls } = radarWith([{ status: 202, body: { accepted: 2, duplicates: 0, refused: 0, drill_id: null } }]);
     const answer = await radar.sendEvents([
       { id: "evt-000001", surfaceId: "scratch-bucket", artifactId: "notes/plan.md", actorId: "agent-17", principalId: "team-a", op: "read", ts: new Date("2026-11-20T12:00:00Z"), contentHash: "sha256:9f2c0e11", sizeBytes: 812 },
       { id: "evt-000002", surfaceId: "scratch-bucket", artifactId: "out/agent-17/step.txt", actorId: "agent-17", op: "write", ts: 1795348820000, contentHash: "sha256:41bd77aa", parentArtifactHash: "sha256:9f2c0e11", sizeBytes: 240, metadata: { region: "us-east-1", retried: false } },
     ]);
-    assert.deepEqual(answer, { accepted: 2, duplicates: 0, drill_id: null });
+    assert.deepEqual(answer, { accepted: 2, duplicates: 0, refused: 0, drill_id: null });
     sent(calls[0], "POST", "/api/v1/swarm/events", {
       events: [
         { id: "evt-000001", surface_id: "scratch-bucket", artifact_id: "notes/plan.md", actor_id: "agent-17", principal_id: "team-a", op: "read", ts: "2026-11-20T12:00:00.000Z", content_hash: "sha256:9f2c0e11", size_bytes: 812 },
         { id: "evt-000002", surface_id: "scratch-bucket", artifact_id: "out/agent-17/step.txt", actor_id: "agent-17", op: "write", ts: 1795348820000, content_hash: "sha256:41bd77aa", parent_artifact_hash: "sha256:9f2c0e11", size_bytes: 240, metadata: { region: "us-east-1", retried: false } },
       ],
     });
+  });
+
+  it("sends the labels the detectors read as they are, beside labels of the caller's own", async () => {
+    const metadata = { refused: true, error_code: "AccessDenied", dry_run: false, read_scope: "prefix" as const, attribute: false, source_ip: "203.0.113.7", session: "web_identity", user_agent: "aws-cli/2.17", sign_in: "push_denied" as const, disables: "cloudtrail", region: "us-east-1" };
+    const { radar, calls } = radarWith([{ status: 202, body: { accepted: 1, duplicates: 0, refused: 1, refused_reason: "This account has 200 surfaces, the most it may have.", drill_id: null } }]);
+    const answer = await radar.sendEvents([{ id: "e1", surfaceId: "aws:111122223333", artifactId: "cloudtrail:StopLogging", actorId: "arn:aws:iam::111122223333:user/svc-reports", op: "write", ts: 1795348800000, metadata }]);
+    assert.equal(answer.refused, 1);
+    assert.match(answer.refused_reason ?? "", /200 surfaces/);
+    sent(calls[0], "POST", "/api/v1/swarm/events", { events: [{ id: "e1", surface_id: "aws:111122223333", artifact_id: "cloudtrail:StopLogging", actor_id: "arn:aws:iam::111122223333:user/svc-reports", op: "write", ts: 1795348800000, metadata }] });
   });
 
   it("sends a drill id with the events when given one, and an ISO string as it is", async () => {
@@ -141,11 +179,34 @@ describe("Radar client", () => {
 
     const one = await radar.getIncident(INCIDENT_ID);
     assert.equal(one.evidence[0]?.event_ids[0], "key-1");
+    assert.equal(one.evidence[0]?.flags, undefined);
     assert.equal(one.timeline[0]?.actor_id, "ip:203.0.113.7");
     sent(calls[2], "GET", `/api/v1/swarm/incidents/${INCIDENT_ID}`);
 
     assert.equal((await radar.closeIncident(INCIDENT_ID)).status, "closed");
     sent(calls[3], "POST", `/api/v1/swarm/incidents/${INCIDENT_ID}/close`);
+  });
+
+  it("reads a finding's flags, through and sources, and which kinds of evidence an action comes from", async () => {
+    const spray = { detector: "credential_spray", score: 0.9, summary: "6 identities were refused from 203.0.113.7 and 1 then got through.", surfaces: ["okta:acme.okta.com"], actors: ["okta:00u1", "okta:00u2", "okta:00u3", "okta:00u4", "okta:00u5", "okta:00u6"], artifacts: ["user.session.start"], event_ids: ["o-1", "o-2"], from: incident.first_event_at, to: incident.last_event_at, flags: ["long", "worked"], through: ["okta:00u3"], sources: ["203.0.113.7"] };
+    const guessed = { detector: "account_guessing", score: 0.7, summary: "s", surfaces: ["okta:acme.okta.com"], actors: ["okta:00u9"], artifacts: ["user.session.start"], event_ids: ["o-9"], from: incident.first_event_at, to: incident.last_event_at, flags: ["shared", "worked"], sources: ["198.51.100.4"] };
+    const detail = {
+      ...incident, severity: "high", title: "Credential spray on okta:acme.okta.com", detectors: ["credential_spray", "account_guessing"], surfaces: ["okta:acme.okta.com"], actors: spray.actors,
+      recommended_actions: [{ action: "revoke_identity", surface: null, actors: ["okta:00u3"], reason: "It got through after the refusals.", detectors: ["credential_spray"] }, { action: "block_source", surface: null, actors: ["ip:203.0.113.7"], reason: "The address the refusals came from.", detectors: ["credential_spray"] }, { action: "review_actors", surface: null, actors: ["okta:00u9"], reason: "Ask the owner whether the sign-in was theirs.", detectors: ["account_guessing"] }],
+      evidence: [spray, guessed], webhook: { type: "swarm.incident.opened", at: "2026-11-20T12:00:07.000Z", delivered: false, attempts: 3 }, timeline: [],
+    };
+    const { radar, calls } = radarWith([{ status: 200, body: detail }]);
+    const one = await radar.getIncident(INCIDENT_ID);
+    assert.deepEqual(one.detectors, ["credential_spray", "account_guessing"]);
+    assert.deepEqual(one.evidence[0]?.flags, ["long", "worked"]);
+    assert.deepEqual(one.evidence[0]?.through, ["okta:00u3"]);
+    assert.deepEqual(one.evidence[0]?.sources, ["203.0.113.7"]);
+    assert.deepEqual(one.evidence[1]?.flags, ["shared", "worked"]);
+    assert.equal(one.evidence[1]?.through, undefined);
+    assert.deepEqual(one.recommended_actions[0]?.detectors, ["credential_spray"]);
+    assert.equal(one.webhook?.attempts, 3);
+    assert.equal(one.enforced, false);
+    sent(calls[0], "GET", `/api/v1/swarm/incidents/${INCIDENT_ID}`);
   });
 
   it("escapes an id in the path", async () => {
@@ -179,7 +240,7 @@ describe("Radar client", () => {
 
   it("reads the thresholds and puts the changed parts as they are", async () => {
     const changed = { sweep: { exemptActors: ["svc-backup"], minArtifacts: 40 }, coldStart: { enabled: false }, response: { enabled: true, minSeverity: "critical" as const } };
-    const inForce = { ...thresholds, sweep: { ...thresholds.sweep, exemptActors: ["svc-backup"], minArtifacts: 40 }, coldStart: { ...thresholds.coldStart, enabled: false }, response: { enabled: true, minSeverity: "critical" } };
+    const inForce = { ...thresholds, sweep: { ...thresholds.sweep, exemptActors: ["svc-backup"], minArtifacts: 40 }, coldStart: { ...thresholds.coldStart, enabled: false }, response: { enabled: true, minSeverity: "critical", evidence: "observed" } };
     const { radar, calls } = radarWith([
       { status: 200, body: { thresholds, changed: {}, defaults: thresholds } },
       { status: 200, body: { thresholds: inForce, changed, defaults: thresholds } },
@@ -199,11 +260,106 @@ describe("Radar client", () => {
     sent(calls[2], "PUT", "/api/v1/swarm/config", {});
   });
 
+  it("puts every section of the settings under the API's own names", async () => {
+    const changed = {
+      windowMinutes: 60, frameworkFingerprint: { enabled: false }, sweep: { prefixWeight: 3, slowArtifacts: 300 }, denialBurst: { minDenied: 20, exemptActors: ["svc-scanner"] }, defenseDisabled: { exemptActors: ["role/teardown"] },
+      credentialSpray: { minIdentities: 8, exemptSources: ["203.0.113.10"] }, accountGuessing: { minRefused: 15, slowRefused: 40, minPushes: 2 }, sharedSource: { windowSeconds: 300 }, toolMix: { enabled: true, minFamilies: 4, minRequests: 30 },
+      incident: { exemptSources: ["203.0.113.10"] }, longLook: { windowHours: 72, everyMinutes: 120, secretArtifacts: 40, deniedCalls: 40, refusedSignIns: 80, sprayIdentities: 20 }, feedWatch: { quietHours: 48 }, response: { enabled: true, minSeverity: "high" as const, evidence: "decoy" as const },
+    };
+    const { radar, calls } = radarWith([{ status: 200, body: { thresholds, changed, defaults: thresholds } }]);
+    const state = await radar.setThresholds(changed);
+    sent(calls[0], "PUT", "/api/v1/swarm/config", changed);
+    assert.equal(state.defaults.toolMix.enabled, false);
+    assert.equal(state.defaults.longLook.windowHours, 48);
+    assert.equal(state.defaults.feedWatch.quietHours, 24);
+    assert.equal(state.defaults.response.evidence, "observed");
+    assert.equal(state.defaults.accountGuessing.minPushes, 3);
+    assert.equal(state.defaults.triage, undefined);
+    assert.equal(state.changed.feedWatch?.quietHours, 48);
+  });
+
   it("sends a CloudTrail body as it is", async () => {
     const log = { Records: [{ eventSource: "s3.amazonaws.com", eventName: "GetObject", eventTime: "2026-11-20T12:00:00Z", userIdentity: { arn: "arn:aws:iam::111122223333:user/svc-reports" }, requestParameters: { bucketName: "acme-build-artifacts", key: "a.txt" } }] };
     const { radar, calls } = radarWith([{ status: 202, body: { records: 1, accepted: 1, duplicates: 0, skipped: 0 } }]);
     assert.deepEqual(await radar.sendCloudTrail(log), { records: 1, accepted: 1, duplicates: 0, skipped: 0 });
     sent(calls[0], "POST", "/api/v1/swarm/connectors/aws", log);
+  });
+
+  it("sends Okta log events as they are: an array, a forwarder's events with their org, and a hook delivery answered with nothing", async () => {
+    const log = { uuid: "0b1c2d3e-0000-4000-8000-000000000001", eventType: "user.session.start", published: "2026-11-20T12:00:00.000Z", outcome: { result: "FAILURE", reason: "INVALID_CREDENTIALS" }, actor: { id: "00u1abcdEFGH2ijkl3m4", type: "User" }, client: { ipAddress: "203.0.113.7", userAgent: { rawUserAgent: "python-requests/2.32" } } };
+    const taken = { events: 1, accepted: 1, duplicates: 0, skipped: 0, refused: 0 };
+    const hook = { eventType: "com.okta.event_hook", source: "https://acme.okta.com/api/v1/eventHooks/who1", data: { events: [log] } };
+    const { radar, calls } = radarWith([{ status: 202, body: taken }, { status: 202, body: { ...taken, events: 2, accepted: 1, skipped: 1 } }, { status: 204, body: null }]);
+
+    assert.deepEqual(await radar.sendOktaEvents([log]), taken);
+    sent(calls[0], "POST", "/api/v1/swarm/connectors/okta", [log]);
+
+    const forwarded = { org: "acme.okta.com", events: [log, { ...log, uuid: "0b1c2d3e-0000-4000-8000-000000000002", eventType: "user.account.update_profile" }] };
+    const answer = await radar.sendOktaEvents(forwarded);
+    assert.equal(answer?.events, 2);
+    assert.equal(answer?.skipped, 1);
+    sent(calls[1], "POST", "/api/v1/swarm/connectors/okta", forwarded);
+
+    assert.equal(await radar.sendOktaEvents(hook), null);
+    sent(calls[2], "POST", "/api/v1/swarm/connectors/okta", hook);
+  });
+
+  it("sends Entra ID sign-ins as they are, and says the tenant once beside them when given one", async () => {
+    const TENANT = "8f6b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d";
+    const signIn = { id: "66ea54eb-6301-4ee5-be62-ff5a759b0100", createdDateTime: "2026-11-20T12:00:00Z", userId: "1f4d3c2b-0000-4000-8000-00000000000a", ipAddress: "203.0.113.7", status: { errorCode: 50126 } };
+    const taken = { records: 1, accepted: 1, duplicates: 0, skipped: 0, refused: 0 };
+    const { radar, calls } = radarWith([{ status: 202, body: taken }]);
+
+    const page = { "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#auditLogs/signIns", value: [signIn] };
+    assert.deepEqual(await radar.sendEntraSignIns(page), taken);
+    sent(calls[0], "POST", "/api/v1/swarm/connectors/entra", page);
+
+    // A bare array with no tenant goes as it is.
+    await radar.sendEntraSignIns([signIn]);
+    sent(calls[1], "POST", "/api/v1/swarm/connectors/entra", [signIn]);
+    await radar.sendEntraSignIns([signIn], {});
+    sent(calls[2], "POST", "/api/v1/swarm/connectors/entra", [signIn]);
+
+    // With a tenant, a bare array is wrapped the way the reader takes a page with its tenant said once.
+    await radar.sendEntraSignIns([signIn], { tenantId: TENANT });
+    sent(calls[3], "POST", "/api/v1/swarm/connectors/entra", { tenantId: TENANT, value: [signIn] });
+    await radar.sendEntraSignIns([], { tenantId: TENANT });
+    sent(calls[4], "POST", "/api/v1/swarm/connectors/entra", { tenantId: TENANT, value: [] });
+
+    // An object gets the tenant beside what it holds, and one it names itself is left as it is.
+    await radar.sendEntraSignIns(page, { tenantId: TENANT });
+    sent(calls[5], "POST", "/api/v1/swarm/connectors/entra", { tenantId: TENANT, ...page });
+    await radar.sendEntraSignIns({ records: [{ properties: signIn }] }, { tenantId: TENANT });
+    sent(calls[6], "POST", "/api/v1/swarm/connectors/entra", { tenantId: TENANT, records: [{ properties: signIn }] });
+    const own = { tenantId: "11111111-2222-4333-8444-555555555555", value: [signIn] };
+    await radar.sendEntraSignIns(own, { tenantId: TENANT });
+    sent(calls[7], "POST", "/api/v1/swarm/connectors/entra", own);
+  });
+
+  it("sends Google Workspace login activities as they are", async () => {
+    const activity = { id: { time: "2026-11-20T12:00:00.000Z", uniqueQualifier: "-1234567890123456789", applicationName: "login", customerId: "C03az79cb" }, actor: { profileId: "117200475532672775346" }, ipAddress: "203.0.113.7", events: [{ type: "login", name: "login_failure", parameters: [{ name: "login_type", value: "google_password" }] }] };
+    const taken = { records: 1, accepted: 1, duplicates: 0, skipped: 0, refused: 0 };
+    const { radar, calls } = radarWith([{ status: 202, body: taken }, { status: 202, body: { ...taken, accepted: 0, duplicates: 1 } }]);
+
+    const page = { kind: "admin#reports#activities", items: [activity] };
+    assert.deepEqual(await radar.sendGoogleWorkspaceLogins(page), taken);
+    sent(calls[0], "POST", "/api/v1/swarm/connectors/google-workspace", page);
+
+    assert.equal((await radar.sendGoogleWorkspaceLogins([activity])).duplicates, 1);
+    sent(calls[1], "POST", "/api/v1/swarm/connectors/google-workspace", [activity]);
+  });
+
+  it("throws OverwingError for a connector's error answer, with the status and the API's message", async () => {
+    const refused = (status: number, error: string, headers?: Record<string, string>) => radarWith([{ status, body: { error }, headers }]).radar;
+
+    await assert.rejects(refused(400, "No Okta log event found.").sendOktaEvents({}), (err: unknown) => err instanceof OverwingError && err.status === 400 && /^No Okta log event found/.test(err.message));
+    await assert.rejects(refused(413, "The body is larger than 2,000,000 bytes.").sendOktaEvents([]), (err: unknown) => err instanceof OverwingError && err.status === 413);
+    await assert.rejects(refused(400, "At most 1000 records in one request.").sendEntraSignIns([]), (err: unknown) => err instanceof OverwingError && err.status === 400 && err.message === "At most 1000 records in one request.");
+    await assert.rejects(refused(402, "Over the month's allowance.").sendEntraSignIns({ value: [] }), (err: unknown) => err instanceof OverwingError && err.status === 402);
+    await assert.rejects(refused(400, "No Google Workspace login activity found.").sendGoogleWorkspaceLogins({}), (err: unknown) => err instanceof OverwingError && err.status === 400);
+    await assert.rejects(refused(422, "This account has 200 surfaces, the most it may have.").sendGoogleWorkspaceLogins({ items: [] }), (err: unknown) => err instanceof OverwingError && err.status === 422);
+    await assert.rejects(refused(403, "This key's scope (\"evaluate\") does not allow POST /api/v1/swarm/connectors/okta.").sendOktaEvents([]), (err: unknown) => err instanceof OverwingError && err.status === 403 && /scope/.test(err.message));
+    await assert.rejects(refused(429, "Too many requests. An account may make 120 a minute.", { "Retry-After": "30" }).sendGoogleWorkspaceLogins({ items: [] }), (err: unknown) => err instanceof OverwingError && err.status === 429 && err.retryAfterSeconds === 30);
   });
 
   it("throws OverwingError for an error answer, with the status and the API's message", async () => {
@@ -251,6 +407,9 @@ describe("Radar client", () => {
           () => radar.getThresholds(),
           () => radar.setThresholds({}),
           () => radar.sendCloudTrail({ Records: [] }),
+          () => radar.sendOktaEvents({ org: "acme.okta.com", events: [] }),
+          () => radar.sendEntraSignIns([], { tenantId: "8f6b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d" }),
+          () => radar.sendGoogleWorkspaceLogins({ items: [] }),
         ];
         for (const call of every) await assert.rejects(call(), (err: unknown) => err instanceof OverwingError && err.status === 0 && /API key missing/.test(err.message));
       }
@@ -323,5 +482,104 @@ describe("verifyRadarWebhook", () => {
     for (const bad of [null, undefined, "", "garbage", `t=${t}`, `v1=${hex}`, `t=,v1=${hex}`, `t=abc,v1=${hex}`, `t=${t},v1=`, `t=${t},v1=${hex.slice(0, 62)}`, `t=${t},v1=${hex.toUpperCase()}`, `t=${t},v1=${"z".repeat(64)}`, `t=${t},v0=${hex}`, `t=${t};v1=${hex}`]) {
       assert.equal(await verifyRadarWebhook(secret, bad, body, { now }), false, `header ${JSON.stringify(bad)}`);
     }
+  });
+});
+
+describe("Radar webhooks", () => {
+  const secret = "made-up-webhook-secret-for-tests";
+  const created_at = "2026-11-20T12:00:06.000Z";
+  const data = {
+    id: INCIDENT_ID, status: "open", severity: "critical", title: "A decoy key was tried", detectors: ["decoy_credential"], surfaces: ["ci-secrets"], actors: ["ip:203.0.113.7"], first_event_at: "2026-11-20T12:00:00.000Z", last_event_at: "2026-11-20T12:00:05.000Z",
+    recommended_actions: [{ action: "rotate_secrets", surface: "ci-secrets", reason: "A decoy key kept here was tried.", detectors: ["decoy_credential"] }], response: { requested: false }, url: `${BASE}/dashboard/swarm/incidents/${INCIDENT_ID}`,
+  };
+  /** The seven events, each as the API sends it. */
+  const seven: Array<{ type: string; created_at: string; data: Record<string, unknown> }> = [
+    { type: "swarm.incident.opened", created_at, data },
+    { type: "swarm.incident.updated", created_at, data: { ...data, response: { requested: true, actions: data.recommended_actions, report_to: `${BASE}/api/v1/swarm/incidents/${INCIDENT_ID}/responses` } } },
+    { type: "swarm.allowance", created_at, data: { month: "2026-11", used: 8000, allowance: 10_000, state: "warning" } },
+    { type: "swarm.scan_truncated", created_at, data: { day: "2026-11-20", scanned: 20_000, window_minutes: 30 } },
+    { type: "swarm.long_look_truncated", created_at, data: { day: "2026-11-20", scanned: 50_000, window_hours: 48 } },
+    { type: "swarm.connector_quiet", created_at, data: { connector: "okta", last_delivery_at: "2026-11-17T18:00:00.000Z", quiet_for_hours: 66, quiet_after_hours: 66.9 } },
+    { type: "swarm.connector_resumed", created_at, data: { connector: "okta", quiet_from: "2026-11-17T18:00:00.000Z", quiet_to: "2026-11-20T12:00:06.000Z", quiet_for_hours: 66, records: 3, accepted: 2 } },
+  ];
+  const others: unknown[] = [
+    { type: "evaluation.completed", created_at, data: { id: "eval_0000000000000001", verdict: "pass" } },
+    { type: "swarm.incident.triaged", created_at, data: { ...data, triage: {} } },
+    { type: "swarm.something_new", created_at, data: {} },
+    { type: "swarm.allowance" }, { type: "swarm.allowance", data: null }, { type: "swarm.allowance", data: "x" }, { data: {} }, { type: 7, data: {} },
+    null, undefined, "swarm.allowance", 7, [], ["swarm.allowance"],
+  ];
+
+  it("tells the seven Radar events from every other body", () => {
+    for (const event of seven) assert.equal(isRadarWebhook(event), true, event.type);
+    for (const other of others) assert.equal(isRadarWebhook(other), false, JSON.stringify(other));
+  });
+
+  it("tells the incident events and the connector events from the rest", () => {
+    assert.deepEqual(seven.filter((e) => isRadarIncidentWebhook(e)).map((e) => e.type), ["swarm.incident.opened", "swarm.incident.updated"]);
+    assert.deepEqual(seven.filter((e) => isRadarConnectorWebhook(e)).map((e) => e.type), ["swarm.connector_quiet", "swarm.connector_resumed"]);
+    for (const other of others) {
+      assert.equal(isRadarIncidentWebhook(other), false, JSON.stringify(other));
+      assert.equal(isRadarConnectorWebhook(other), false, JSON.stringify(other));
+    }
+  });
+
+  it("gives each event its own data once it is told apart", () => {
+    /** What a receiver reads of each event. One line for every member of the union. */
+    const read = (event: RadarWebhook): string => {
+      switch (event.type) {
+        case "swarm.incident.opened":
+        case "swarm.incident.updated":
+          return `${event.data.severity} ${event.data.response.requested ? event.data.response.report_to : "notice"}`;
+        case "swarm.allowance":
+          return `${event.data.state} ${event.data.used}/${event.data.allowance} ${event.data.month}`;
+        case "swarm.scan_truncated":
+          return `${event.data.scanned} in ${event.data.window_minutes} min`;
+        case "swarm.long_look_truncated":
+          return `${event.data.scanned} in ${event.data.window_hours} h`;
+        case "swarm.connector_quiet":
+          return `${event.data.connector} quiet after ${event.data.quiet_after_hours} h`;
+        case "swarm.connector_resumed":
+          return `${event.data.connector} back with ${event.data.records}/${event.data.accepted}, first ${event.data.first_delivery_at ?? "none"}`;
+      }
+    };
+    const said = seven.map((event) => (isRadarWebhook(event) ? read(event) : "not Radar's"));
+    assert.deepEqual(said, [
+      "critical notice",
+      `critical ${BASE}/api/v1/swarm/incidents/${INCIDENT_ID}/responses`,
+      "warning 8000/10000 2026-11",
+      "20000 in 30 min",
+      "50000 in 48 h",
+      "okta quiet after 66.9 h",
+      "okta back with 3/2, first none",
+    ]);
+    const early = { type: "swarm.connector_resumed", created_at, data: { ...seven[6]!.data, first_delivery_at: "2026-11-19T09:00:00.000Z" } };
+    assert.equal(isRadarWebhook(early) && read(early), "okta back with 3/2, first 2026-11-19T09:00:00.000Z");
+  });
+
+  it("a receiver checks the signature, branches, and has a 2xx for every event it was sent", async () => {
+    const t = 1795348806;
+    const now = new Date(t * 1000 + 2_000);
+    const sign = (payload: string): string => `t=${t},v1=${createHmac("sha256", secret).update(`${t}.${payload}`).digest("hex")}`;
+    /** A receiver as the README writes it: 401 for a bad signature, and 204 for everything that is Overwing's. */
+    const receive = async (header: string | null, raw: string): Promise<{ status: number; handled: string | null }> => {
+      if (!(await verifyRadarWebhook(secret, header, raw, { now }))) return { status: 401, handled: null };
+      const event: unknown = JSON.parse(raw);
+      if (isRadarIncidentWebhook(event)) return { status: 204, handled: `incident ${event.data.id}` };
+      if (isRadarConnectorWebhook(event)) return { status: 204, handled: `connector ${event.data.connector}` };
+      if (isRadarWebhook(event)) return { status: 204, handled: event.type };
+      return { status: 204, handled: null };
+    };
+    const handled: Array<string | null> = [];
+    for (const event of [...seven, others[0], others[1], others[2]]) {
+      const raw = JSON.stringify(event);
+      const answer = await receive(sign(raw), raw);
+      assert.equal(answer.status, 204, raw.slice(0, 60));
+      handled.push(answer.handled);
+    }
+    assert.deepEqual(handled, [`incident ${INCIDENT_ID}`, `incident ${INCIDENT_ID}`, "swarm.allowance", "swarm.scan_truncated", "swarm.long_look_truncated", "connector okta", "connector okta", null, null, null]);
+    const raw = JSON.stringify(seven[5]);
+    assert.deepEqual(await receive(sign(raw), raw.replace("66.9", "24")), { status: 401, handled: null });
+    assert.deepEqual(await receive(null, raw), { status: 401, handled: null });
   });
 });
