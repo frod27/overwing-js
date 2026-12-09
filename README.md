@@ -272,7 +272,7 @@ What to know about events:
 - An event `id` sent again is counted once, so send the same batch again when no answer came back.
 - Send `principalId` (who the actor works for) wherever you know it. Actors that share one are never a finding.
 - Report the reads and listings, not only the writes.
-- `metadata` holds up to 16 short labels, never contents. The detectors read ten of them when sent, typed as `RadarEventLabels`: `refused`, `error_code`, `dry_run`, `read_scope`, `attribute`, `source_ip`, `session`, `user_agent`, `sign_in` and `disables`. What each tells Radar is in the [quickstart](https://overwing.ai/radar/quickstart.md). Other labels of your own go beside them.
+- `metadata` holds up to 16 short labels, never contents. The detectors read eleven of them when sent, typed as `RadarEventLabels`: `refused`, `error_code`, `dry_run`, `read_scope`, `attribute`, `source_ip`, `session`, `user_agent`, `sign_in`, `disables` and `opaque`. What each tells Radar is in the [quickstart](https://overwing.ai/radar/quickstart.md). Other labels of your own go beside them.
 
 Every Radar call needs a key, and fails with an `OverwingError` before any request when there is none. A key of scope `swarm` can call `sendEvents` and the four connector senders and nothing else, so it is the one to put in the infrastructure you are watching. `reportResponse` takes a key of scope `respond`, which can do nothing else, or `full`. A key of scope `radar_read` can call `status`, `listIncidents`, `getIncident`, `listResponses` and `listSurfaces` and change nothing: it is the one to give an agent that only reads what Radar found. It cannot read the settings or the decoys. The rest needs a key of scope `full`.
 
@@ -284,7 +284,7 @@ The same goes for everything else an incident holds. Surfaces, entries, actors, 
 
 ### Detectors
 
-An incident's `detectors`, and each finding's `detector`, is one of fourteen (`RadarDetector`), in the order a scan reports them:
+An incident's `detectors`, and each finding's `detector`, is one of fifteen (`RadarDetector`), in the order a scan reports them:
 
 | Detector | Fires when |
 |---|---|
@@ -302,6 +302,7 @@ An incident's `detectors`, and each finding's `detector`, is one of fourteen (`R
 | `convergence` | 3 or more unrelated actors read the same artifact and each then write, within 10 minutes. |
 | `relay_chain` | One artifact's lineage passes through 3 or more unrelated actors, over 3 or more writes. |
 | `cold_start_cluster` | 5 or more unrelated actors with no history arrive on one surface within 120 seconds. |
+| `opaque_relay` | Off unless you switch it on. An entry your sender labelled `opaque` was written by one actor and read by 2 or more unrelated others, or 2 or more such writes follow one from another (`parentArtifactHash`) through unrelated actors, on a surface where most of what is written is not labelled. See [Unreadable material between agents](#unreadable-material-between-agents-neuralese). |
 
 The numbers are the defaults; `setThresholds` changes them.
 
@@ -319,8 +320,36 @@ A finding in `detail.evidence` may carry `flags` (`RadarEvidenceFlag`): what els
 | `shared` | `framework_fingerprint`, `credential_spray`, `account_guessing` | An address the evidence came from is one that other identities sign in from: an office, a gateway, a VPN. It is left out of `block_source`. |
 | `worked` | `credential_spray`, `account_guessing` | After the refusals, a call or a sign-in got through. The incident is at least high. |
 | `pushes` | `account_guessing` | The account's owner refused push notifications they did not ask for. |
+| `opaque` | `opaque_relay` | The finding rests on the label `opaque`, which a sender set on the events. It changes nothing, ever: it recommends no action, names nobody in any action, and does not raise the severity of an incident it joins. |
 
 Two more fields come with them. `through`, on a `credential_spray` flagged `worked`: the identities, among the finding's actors, that got a call through from the same address. `sources`: the addresses the evidence came from, sorted, when they are few. What each flag changes about the severity and the actions is in the [quickstart](https://overwing.ai/radar/quickstart.md).
+
+### Unreadable material between agents (neuralese)
+
+Agents can pass each other material no person can read: an encoded blob, an array of numbers, a model's own vectors. Radar cannot read the artifact and cannot say what it holds or whether it is harmful. It says that agents passed material between them that the account's own sender could not read, in a place where that was not usual. The finding is off until you switch it on, recommends no action and accuses nobody. More: https://overwing.ai/radar/neuralese
+
+Radar is never sent content, so it cannot tell that an artifact is unreadable. Your sender can: it holds the content, and says so with the label `opaque: true` on the event that wrote the artifact. On a read alone the label says nothing. `looksOpaque(text)` is a test your sender may run on its own side before it sets the label. The text never leaves you: Radar is sent the label and nothing else.
+
+```ts
+import { Radar, looksOpaque } from "overwing";
+
+const text = await scratch.read(key);            // your own store, in a place where agents write to each other
+await new Radar().sendEvents([{ id, surfaceId: "agent-scratch", artifactId: key, actorId, op: "write", ts: new Date(), contentHash,
+  metadata: looksOpaque(text) ? { opaque: true } : null }]);
+```
+
+`looksOpaque` is a copy of the API's own reference test, and agrees with every one of its 91 [texts and answers](https://overwing.ai/radar/opaque-vectors.json). A text under 200 characters is never unreadable. A longer one is when more than half of it is encoded runs (stretches of at least 40 letters, digits and `+ / = - _` with few of those marks among them: base64 and hex), or when it is an array of at least 32 decimal numbers, or when more than half of its characters are not letters, digits, spaces or common punctuation in any script. Lengths are counted in Unicode code points.
+
+It knows no format, so it calls some ordinary content unreadable: Markdown, HTML or a notebook with an image inline as base64; a list of checksums, and `go.sum`; a presigned URL; GeoJSON, and a column of prices; terminal output drawn with box characters. So label only the places where agents write to each other, and do not label a key or a certificate you recognise. And it answers no to what is unreadable in ordinary characters: an array of whole numbers, a shorthand made of letters, pieces shorter than 40 characters, anything padded with enough prose.
+
+The finding made from the label is `opaque_relay`, and it is off by default. Switch it on with the `opaqueRelay` setting:
+
+```ts
+await radar.setThresholds({ opaqueRelay: { enabled: true } });   // minReaders 2, minChain 2 unless you set them
+await radar.setThresholds({ opaqueRelay: { exemptSurfaces: ["vector-store"], exemptActors: ["svc-embeddings"] } });
+```
+
+It counts strangers only: actors that share a `principalId` are one fleet. It speaks only where unreadable entries are not the usual thing on the surface, so a vector store stays silent without being exempted. The incident is low. It is a finding for relays that nobody took care to hide: anyone who means to stay unseen by it can.
 
 ### A decoy key
 
@@ -377,6 +406,7 @@ await radar.sendGoogleWorkspaceLogins({ items: [/* activities */] });   // the R
 | `sweep`, `denialBurst` | What one identity reads, or is refused, inside a span. Each has `exemptActors`. |
 | `credentialSpray`, `accountGuessing`, `sharedSource`, `toolMix` | What is counted from one address, or against one account. Each has `exemptSources`: a gateway of your own. `toolMix` is off unless you switch it on. |
 | `convergence`, `relayChain`, `coldStart` | What a group of unrelated actors does. |
+| `opaqueRelay` | Off by default. An entry a sender labelled `opaque` moved between unrelated actors: `minReaders` (2) others read it, or `minChain` (2) such writes follow one from another. `exemptSurfaces` and `exemptActors` are left out. |
 | `incident` | When findings join one incident and when a quiet one closes. `exemptSources` are addresses that are no reason to join. |
 | `longLook` | A second, rare look over many hours, for an operation too slow for a scan to count. |
 | `feedWatch` | Telling you when a connector that was delivering stops: `quietHours`, 24 unless you set it. |
@@ -388,7 +418,27 @@ await radar.setThresholds({ toolMix: { enabled: true } });   // the exemption an
 await radar.setThresholds({});                               // every default restored
 ```
 
-`setThresholds` is laid over what the account changed before, section by section, so one change never undoes another: send only the settings to change. A list (`exemptActors`, `exemptSources`) is one setting and is replaced whole. To take a change back, send the default value. Earlier versions of this README said a change replaced every earlier one; the API now lays it over them.
+`setThresholds` is laid over what the account changed before, section by section, so one change never undoes another: send only the settings to change. A list (`exemptActors`, `exemptSources`, `exemptSurfaces`) is one setting and is replaced whole. To take a change back, send the default value. Earlier versions of this README said a change replaced every earlier one; the API now lays it over them.
+
+### Compact answers
+
+An agent that pays for what it reads can ask for the same answers in fewer bytes. The five reader calls (`status`, `listIncidents`, `getIncident`, `listResponses`, `listSurfaces`) take `compact: true`, which sends `format=compact`:
+
+```ts
+import { rowsToObjects } from "overwing";
+import type { RadarCompactIncidentRow } from "overwing";
+
+const answer = await radar.listIncidents({ status: "open", compact: true });
+answer.incidents;   // { cols: ["id", "status", "severity", "title", ...], rows: [["swi_...", "open", "critical", "A decoy key was tried", ...]] }
+answer.omitted;     // { fields: ["surfaces", "actors", "responses", "url"], from: "GET /api/v1/swarm/incidents/{id}", tool: "radar_get_incident" }
+
+for (const incident of rowsToObjects<RadarCompactIncidentRow>(answer.incidents)) {
+  incident.severity;                // objects again, a field for each name in `cols`
+  incident.recommended_actions;     // a table inside a row becomes objects too
+}
+```
+
+It is still JSON, and every name is the full answer's own. A list of objects becomes a table, `{ cols, rows }`: the names once, and then a row for each item. A field that is null, an empty list or an empty object is left out, so absent means what null or empty means in the full answer: with no open incident the answer above is `{}`, and `rowsToObjects(answer.incidents)` is `[]`. The list of incidents leaves out what each incident's own route gives, and says which fields in `omitted`. An incident's `id`, `status` and `severity`, and what it recommends, are never left out. Without `compact` nothing changes, the types included.
 
 ### Webhooks
 

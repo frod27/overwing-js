@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { describe, it } from "node:test";
-import { Overwing, OverwingError, Radar, isRadarConnectorWebhook, isRadarIncidentWebhook, isRadarWebhook, verifyRadarWebhook } from "../dist/index.js";
-import type { RadarWebhook } from "../dist/index.js";
+import { Overwing, OverwingError, Radar, isRadarConnectorWebhook, isRadarIncidentWebhook, isRadarWebhook, rowsToObjects, verifyRadarWebhook } from "../dist/index.js";
+import type { RadarCompactIncidentRow, RadarConnectorStatus, RadarRow, RadarSurface, RadarWebhook } from "../dist/index.js";
 import type { Call } from "./helpers.ts";
 import { scriptedFetch } from "./helpers.ts";
 
@@ -27,6 +27,7 @@ const thresholds = {
   sharedSource: { enabled: true, minIdentities: 3, windowSeconds: 600, exemptSources: [] },
   toolMix: { enabled: false, minFamilies: 3, minRequests: 20, windowSeconds: 60, exemptSources: [] },
   convergence: { enabled: true, minActors: 3, windowSeconds: 600 }, relayChain: { enabled: true, minActors: 3, minLength: 3 }, coldStart: { enabled: true, minActors: 5, burstSeconds: 120, newWithinSeconds: 600 },
+  opaqueRelay: { enabled: false, minReaders: 2, minChain: 2, exemptSurfaces: [], exemptActors: [] },
   incident: { mergeWindowSeconds: 1800, quietCloseSeconds: 1800, exemptSources: [] },
   longLook: { enabled: true, windowHours: 48, everyMinutes: 60, secretArtifacts: 25, deniedCalls: 25, refusedSignIns: 50, sprayIdentities: 15 },
   feedWatch: { enabled: true, quietHours: 24 }, response: { enabled: false, minSeverity: "critical", evidence: "observed" },
@@ -91,7 +92,7 @@ describe("Radar client", () => {
   });
 
   it("sends the labels the detectors read as they are, beside labels of the caller's own", async () => {
-    const metadata = { refused: true, error_code: "AccessDenied", dry_run: false, read_scope: "prefix" as const, attribute: false, source_ip: "203.0.113.7", session: "web_identity", user_agent: "aws-cli/2.17", sign_in: "push_denied" as const, disables: "cloudtrail", region: "us-east-1" };
+    const metadata = { refused: true, error_code: "AccessDenied", dry_run: false, read_scope: "prefix" as const, attribute: false, source_ip: "203.0.113.7", session: "web_identity", user_agent: "aws-cli/2.17", sign_in: "push_denied" as const, disables: "cloudtrail", opaque: true as const, region: "us-east-1" };
     const { radar, calls } = radarWith([{ status: 202, body: { accepted: 1, duplicates: 0, refused: 1, refused_reason: "This account has 200 surfaces, the most it may have.", drill_id: null } }]);
     const answer = await radar.sendEvents([{ id: "e1", surfaceId: "aws:111122223333", artifactId: "cloudtrail:StopLogging", actorId: "arn:aws:iam::111122223333:user/svc-reports", op: "write", ts: 1795348800000, metadata }]);
     assert.equal(answer.refused, 1);
@@ -209,6 +210,17 @@ describe("Radar client", () => {
     sent(calls[0], "GET", `/api/v1/swarm/incidents/${INCIDENT_ID}`);
   });
 
+  it("reads an unreadable relay: the detector, its flag, and no action", async () => {
+    const relay = { detector: "opaque_relay", score: 0.3, summary: "agent-3 wrote an entry its sender could not read and 2 others read it. Radar cannot read the artifact and cannot say what it holds or whether it is harmful.", surfaces: ["agent-scratch"], actors: ["agent-3", "agent-9", "agent-12"], artifacts: ["notes/handoff-7"], event_ids: ["e-1", "e-2", "e-3"], from: incident.first_event_at, to: incident.last_event_at, flags: ["opaque"] };
+    const { radar } = radarWith([{ status: 200, body: { ...incident, severity: "low", title: "Unreadable relay on agent-scratch", detectors: ["opaque_relay"], surfaces: ["agent-scratch"], actors: relay.actors, recommended_actions: [], evidence: [relay], webhook: null, timeline: [] } }]);
+    const one = await radar.getIncident(INCIDENT_ID);
+    assert.deepEqual(one.detectors, ["opaque_relay"]);
+    assert.equal(one.evidence[0]?.detector, "opaque_relay");
+    assert.deepEqual(one.evidence[0]?.flags, ["opaque"]);
+    assert.deepEqual(one.recommended_actions, []);
+    assert.equal(one.severity, "low");
+  });
+
   it("escapes an id in the path", async () => {
     const { radar, calls } = radarWith([{ status: 400, body: { error: "Not an incident id." } }, { status: 400, body: { error: "Not a decoy id." } }]);
     await assert.rejects(radar.getIncident("a/b?c"), OverwingError);
@@ -264,12 +276,15 @@ describe("Radar client", () => {
     const changed = {
       windowMinutes: 60, frameworkFingerprint: { enabled: false }, sweep: { prefixWeight: 3, slowArtifacts: 300 }, denialBurst: { minDenied: 20, exemptActors: ["svc-scanner"] }, defenseDisabled: { exemptActors: ["role/teardown"] },
       credentialSpray: { minIdentities: 8, exemptSources: ["203.0.113.10"] }, accountGuessing: { minRefused: 15, slowRefused: 40, minPushes: 2 }, sharedSource: { windowSeconds: 300 }, toolMix: { enabled: true, minFamilies: 4, minRequests: 30 },
+      opaqueRelay: { enabled: true, minReaders: 1, minChain: 3, exemptSurfaces: ["vector-store"], exemptActors: ["svc-embeddings"] },
       incident: { exemptSources: ["203.0.113.10"] }, longLook: { windowHours: 72, everyMinutes: 120, secretArtifacts: 40, deniedCalls: 40, refusedSignIns: 80, sprayIdentities: 20 }, feedWatch: { quietHours: 48 }, response: { enabled: true, minSeverity: "high" as const, evidence: "decoy" as const },
     };
     const { radar, calls } = radarWith([{ status: 200, body: { thresholds, changed, defaults: thresholds } }]);
     const state = await radar.setThresholds(changed);
     sent(calls[0], "PUT", "/api/v1/swarm/config", changed);
     assert.equal(state.defaults.toolMix.enabled, false);
+    assert.deepEqual(state.defaults.opaqueRelay, { enabled: false, minReaders: 2, minChain: 2, exemptSurfaces: [], exemptActors: [] });
+    assert.equal(state.changed.opaqueRelay?.minReaders, 1);
     assert.equal(state.defaults.longLook.windowHours, 48);
     assert.equal(state.defaults.feedWatch.quietHours, 24);
     assert.equal(state.defaults.response.evidence, "observed");
@@ -410,6 +425,11 @@ describe("Radar client", () => {
           () => radar.sendOktaEvents({ org: "acme.okta.com", events: [] }),
           () => radar.sendEntraSignIns([], { tenantId: "8f6b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d" }),
           () => radar.sendGoogleWorkspaceLogins({ items: [] }),
+          () => radar.status({ compact: true }),
+          () => radar.listSurfaces({ compact: true }),
+          () => radar.listIncidents({ compact: true }),
+          () => radar.getIncident(INCIDENT_ID, { compact: true }),
+          () => radar.listResponses(INCIDENT_ID, { compact: true }),
         ];
         for (const call of every) await assert.rejects(call(), (err: unknown) => err instanceof OverwingError && err.status === 0 && /API key missing/.test(err.message));
       }
@@ -434,6 +454,165 @@ describe("Radar client", () => {
       if (saved) process.env.OVERWING_API_KEY = saved;
       else delete process.env.OVERWING_API_KEY;
     }
+  });
+});
+
+describe("Radar compact answers", () => {
+  /** Each answer as the API gives it with format=compact, for the full answers the tests above use. */
+  const actions = { cols: ["action", "surface", "actors", "reason"], rows: [["rotate_secrets", "ci-secrets", null, "A decoy key kept here was tried."], ["block_source", null, ["ip:203.0.113.7"], "The addresses the decoy key was tried from."]] };
+  const QUIET_ID = "swi_BBBBBBBBBBBBBBBBBBBB";
+  const compactStatus = {
+    product: "Overwing Radar", events_this_month: 12, monitoring: { active: false, status: "none", cancel_at_period_end: false }, pricing: { free_monthly_events: 10_000, monitoring_monthly_events: 10_000_000 }, feed_watch: { enabled: true, quiet_hours: 24 },
+    connectors: { cols: ["connector", "last_delivery_at", "deliveries_counted", "quiet", "quiet_after_hours", "notice", "notice_tries"], rows: [["aws", "2026-11-20T11:58:00.000Z", 5, false, 24, null, 0], ["okta", "2026-11-17T18:00:00.000Z", 5, true, 66.9, "undelivered", 2]] },
+    limits: { events_per_request: 500, request_bytes: 1_000_000, requests_per_minute: 120, retention_days: 30, surfaces: 200, decoys: 500 },
+  };
+  const compactList = {
+    incidents: {
+      cols: ["id", "status", "severity", "title", "detectors", "first_event_at", "last_event_at", "opened_at", "updated_at", "recommended_actions", "enforced", "evidence_count"],
+      rows: [
+        [INCIDENT_ID, "open", "critical", "A decoy key was tried", ["decoy_credential"], incident.first_event_at, incident.last_event_at, incident.opened_at, incident.updated_at, actions, false, 1],
+        [QUIET_ID, "open", "low", "Unreadable relay on agent-scratch", ["opaque_relay"], incident.first_event_at, incident.last_event_at, incident.opened_at, incident.updated_at, null, false, 2],
+      ],
+    },
+    omitted: { fields: ["surfaces", "actors", "responses", "url"], from: "GET /api/v1/swarm/incidents/{id}", tool: "radar_get_incident" },
+  };
+  const compactDetail = {
+    id: INCIDENT_ID, status: "open", severity: "critical", title: "A decoy key was tried", detectors: ["decoy_credential"], surfaces: ["ci-secrets"], actors: ["ip:203.0.113.7"], first_event_at: incident.first_event_at, last_event_at: incident.last_event_at, opened_at: incident.opened_at, updated_at: incident.updated_at,
+    recommended_actions: actions, enforced: false, url: incident.url,
+    evidence: { cols: ["detector", "score", "summary", "surfaces", "actors", "artifacts", "event_ids", "from", "to"], rows: [["decoy_credential", 1, "s", ["ci-secrets"], ["ip:203.0.113.7"], ["credential:llm-gateway-a1b2c3"], ["key-1"], incident.first_event_at, incident.last_event_at]] },
+    timeline: { cols: ["at", "event_id", "actor_id", "op", "surface_id", "artifact_id", "metadata"], rows: [[incident.first_event_at, "key-1", "ip:203.0.113.7", "read", "ci-secrets", "credential:llm-gateway-a1b2c3", { path: "/v1/chat/completions" }]] },
+  };
+  const compactResponses = { incident_id: INCIDENT_ID, responses: { cols: ["action", "target", "status", "by", "at"], rows: [["block_source", "ip:203.0.113.7", "done", "responder-east", "2026-11-20T12:00:48.000Z"]] }, contained_in_seconds: 42 };
+  const compactSurfaces = { surfaces: { cols: ["id", "kind", "label", "created_at", "last_24h"], rows: [["scratch-bucket", "bucket", "Scratch", "2026-11-20T12:00:00.000Z", { events: 40, actors: 3, last_event_at: "2026-11-20T12:00:20.000Z" }], ["vault", "secrets", null, "2026-11-20T12:00:00.000Z", { events: 0, actors: 0 }]] } };
+
+  it("asks each of the five reader calls for format=compact, and for nothing new without the option", async () => {
+    const { radar, calls } = radarWith([{ status: 200, body: {} }]);
+    await radar.status({ compact: true });
+    sent(calls[0], "GET", "/api/v1/swarm?format=compact");
+    await radar.listIncidents({ compact: true });
+    sent(calls[1], "GET", "/api/v1/swarm/incidents?format=compact");
+    await radar.listIncidents({ status: "open", limit: 10, compact: true });
+    sent(calls[2], "GET", "/api/v1/swarm/incidents?status=open&limit=10&format=compact");
+    await radar.getIncident(INCIDENT_ID, { compact: true });
+    sent(calls[3], "GET", `/api/v1/swarm/incidents/${INCIDENT_ID}?format=compact`);
+    await radar.listResponses(INCIDENT_ID, { compact: true });
+    sent(calls[4], "GET", `/api/v1/swarm/incidents/${INCIDENT_ID}/responses?format=compact`);
+    await radar.listSurfaces({ compact: true });
+    sent(calls[5], "GET", "/api/v1/swarm/surfaces?format=compact");
+
+    await radar.status();
+    await radar.status({});
+    await radar.status({ compact: false });
+    for (const i of [6, 7, 8]) sent(calls[i], "GET", "/api/v1/swarm");
+    await radar.listIncidents({ status: "closed", compact: false });
+    sent(calls[9], "GET", "/api/v1/swarm/incidents?status=closed");
+    await radar.getIncident(INCIDENT_ID, { compact: false });
+    sent(calls[10], "GET", `/api/v1/swarm/incidents/${INCIDENT_ID}`);
+    await radar.listResponses(INCIDENT_ID, {});
+    sent(calls[11], "GET", `/api/v1/swarm/incidents/${INCIDENT_ID}/responses`);
+    await radar.listSurfaces({});
+    sent(calls[12], "GET", "/api/v1/swarm/surfaces");
+    // An id is still escaped, and the option follows it.
+    await radar.getIncident("a/b?c", { compact: true });
+    assert.equal(calls[13]?.url, `${BASE}/api/v1/swarm/incidents/a%2Fb%3Fc?format=compact`);
+  });
+
+  it("reads the compact status: fields that held nothing are absent, and the connectors are a table", async () => {
+    const { radar } = radarWith([{ status: 200, body: compactStatus }]);
+    const status = await radar.status({ compact: true });
+    assert.equal(status.events_this_month, 12);
+    assert.equal(status.monthly_allowance, undefined);
+    assert.equal(status.pricing?.drill_usd, undefined);
+    assert.deepEqual(status.connectors?.cols.slice(0, 2), ["connector", "last_delivery_at"]);
+    const connectors = rowsToObjects<RadarRow<RadarConnectorStatus>>(status.connectors);
+    assert.deepEqual(connectors, [
+      { connector: "aws", last_delivery_at: "2026-11-20T11:58:00.000Z", deliveries_counted: 5, quiet: false, quiet_after_hours: 24, notice_tries: 0 },
+      { connector: "okta", last_delivery_at: "2026-11-17T18:00:00.000Z", deliveries_counted: 5, quiet: true, quiet_after_hours: 66.9, notice: "undelivered", notice_tries: 2 },
+    ]);
+    assert.equal(connectors[1]?.notice, "undelivered");
+  });
+
+  it("reads the compact list of incidents, with what it left out said once", async () => {
+    const { radar } = radarWith([{ status: 200, body: compactList }, { status: 200, body: {} }]);
+    const answer = await radar.listIncidents({ status: "open", compact: true });
+    assert.deepEqual(answer.omitted?.fields, ["surfaces", "actors", "responses", "url"]);
+    assert.deepEqual(answer.incidents?.cols.slice(0, 3), ["id", "status", "severity"]);
+    const incidents = rowsToObjects<RadarCompactIncidentRow>(answer.incidents);
+    assert.deepEqual(incidents.map((i) => `${i.id} ${i.status} ${i.severity} ${i.evidence_count}`), [`${INCIDENT_ID} open critical 1`, `${QUIET_ID} open low 2`]);
+    // A table inside a row is objects too, and a place held as null is absent.
+    assert.deepEqual(incidents[0]?.recommended_actions, [{ action: "rotate_secrets", surface: "ci-secrets", reason: "A decoy key kept here was tried." }, { action: "block_source", actors: ["ip:203.0.113.7"], reason: "The addresses the decoy key was tried from." }]);
+    assert.equal("recommended_actions" in incidents[1]!, false);
+    assert.equal(incidents[1]?.enforced, false);
+    assert.equal("url" in incidents[0]!, false);
+
+    // With no incident the answer is empty, and an absent table is no objects.
+    const none = await radar.listIncidents({ compact: true });
+    assert.deepEqual(none, {});
+    assert.deepEqual(rowsToObjects(none.incidents), []);
+  });
+
+  it("reads one compact incident, its responses and the surfaces", async () => {
+    const { radar } = radarWith([{ status: 200, body: compactDetail }, { status: 200, body: compactResponses }, { status: 200, body: { incident_id: INCIDENT_ID } }, { status: 200, body: compactSurfaces }]);
+    const one = await radar.getIncident(INCIDENT_ID, { compact: true });
+    assert.equal(one.id, INCIDENT_ID);
+    assert.equal(one.severity, "critical");
+    assert.equal(one.closed_at, undefined);
+    assert.equal(one.webhook, undefined);
+    assert.deepEqual(rowsToObjects(one.evidence).map((e) => e.detector), ["decoy_credential"]);
+    assert.deepEqual(rowsToObjects(one.timeline), [{ at: incident.first_event_at, event_id: "key-1", actor_id: "ip:203.0.113.7", op: "read", surface_id: "ci-secrets", artifact_id: "credential:llm-gateway-a1b2c3", metadata: { path: "/v1/chat/completions" } }]);
+    assert.equal(rowsToObjects(one.recommended_actions).length, 2);
+    assert.deepEqual(rowsToObjects(one.responses), []);
+
+    const reported = await radar.listResponses(INCIDENT_ID, { compact: true });
+    assert.equal(reported.contained_in_seconds, 42);
+    assert.deepEqual(rowsToObjects(reported.responses), [{ action: "block_source", target: "ip:203.0.113.7", status: "done", by: "responder-east", at: "2026-11-20T12:00:48.000Z" }]);
+    const nothing = await radar.listResponses(INCIDENT_ID, { compact: true });
+    assert.deepEqual(rowsToObjects(nothing.responses), []);
+    assert.equal(nothing.contained_in_seconds, undefined);
+
+    const surfaces = rowsToObjects<RadarRow<RadarSurface>>((await radar.listSurfaces({ compact: true })).surfaces);
+    assert.deepEqual(surfaces, [
+      { id: "scratch-bucket", kind: "bucket", label: "Scratch", created_at: "2026-11-20T12:00:00.000Z", last_24h: { events: 40, actors: 3, last_event_at: "2026-11-20T12:00:20.000Z" } },
+      { id: "vault", kind: "secrets", created_at: "2026-11-20T12:00:00.000Z", last_24h: { events: 0, actors: 0 } },
+    ]);
+  });
+});
+
+describe("rowsToObjects", () => {
+  it("gives one object for each row, a field for each name, in the table's order", () => {
+    const objects = rowsToObjects({ cols: ["id", "n", "on"], rows: [["a", 1, true], ["b", 2, false]] });
+    assert.deepEqual(objects, [{ id: "a", n: 1, on: true }, { id: "b", n: 2, on: false }]);
+    assert.deepEqual(Object.keys(objects[0]!), ["id", "n", "on"]);
+  });
+
+  it("leaves out what holds nothing, and keeps false, zero and an empty string", () => {
+    assert.deepEqual(rowsToObjects({ cols: ["a", "b", "c", "d", "e", "f", "g"], rows: [[null, [], {}, false, 0, "", undefined]] }), [{ d: false, e: 0, f: "" }]);
+    // A row shorter than cols has nothing in the places it lacks.
+    assert.deepEqual(rowsToObjects({ cols: ["a", "b"], rows: [["x"], []] }), [{ a: "x" }, {}]);
+  });
+
+  it("turns a table inside a row, or inside an object in a row, into objects too", () => {
+    const inner = { cols: ["action", "actors"], rows: [["block_source", ["ip:203.0.113.7"]], ["review_actors", null]] };
+    assert.deepEqual(rowsToObjects({ cols: ["id", "recommended_actions", "more"], rows: [["i1", inner, { deep: inner, list: [inner] }]] }), [
+      { id: "i1", recommended_actions: [{ action: "block_source", actors: ["ip:203.0.113.7"] }, { action: "review_actors" }], more: { deep: [{ action: "block_source", actors: ["ip:203.0.113.7"] }, { action: "review_actors" }], list: [[{ action: "block_source", actors: ["ip:203.0.113.7"] }, { action: "review_actors" }]] } },
+    ]);
+    // An object that only resembles a table is left as it is: a third member, or a name that is not text.
+    assert.deepEqual(rowsToObjects({ cols: ["m"], rows: [[{ cols: ["a"], rows: [[1]], extra: true }], [{ cols: [1], rows: [[1]] }]] }), [{ m: { cols: ["a"], rows: [[1]], extra: true } }, { m: { cols: [1], rows: [[1]] } }]);
+  });
+
+  it("gives no objects for a table that is absent, empty, or not a table", () => {
+    assert.deepEqual(rowsToObjects(undefined), []);
+    assert.deepEqual(rowsToObjects(null), []);
+    assert.deepEqual(rowsToObjects({ cols: [], rows: [] }), []);
+    assert.deepEqual(rowsToObjects({ cols: ["a"], rows: [] }), []);
+    for (const not of [[], [{ a: 1 }], "x", 7, {}, { cols: ["a"] }, { rows: [[1]] }, { cols: "a", rows: [[1]] }, { cols: ["a"], rows: [1] }]) assert.deepEqual(rowsToObjects(not as never), [], JSON.stringify(not));
+  });
+
+  it("does not change the table it is given", () => {
+    const table = { cols: ["id", "t"], rows: [["a", { cols: ["x"], rows: [[null]] }]] };
+    const before = JSON.stringify(table);
+    assert.deepEqual(rowsToObjects(table), [{ id: "a", t: [{}] }]);
+    assert.equal(JSON.stringify(table), before);
   });
 });
 

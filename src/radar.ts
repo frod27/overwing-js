@@ -3,6 +3,11 @@ import { Transport, env, query } from "./http.js";
 import type { RequestInitLite, TransportOptions } from "./http.js";
 import type {
   RadarCloudTrailResult,
+  RadarCompactIncident,
+  RadarCompactIncidents,
+  RadarCompactResponses,
+  RadarCompactStatus,
+  RadarCompactSurfaces,
   RadarConnectorWebhook,
   RadarDecoy,
   RadarDecoyKeyMinted,
@@ -25,11 +30,14 @@ import type {
   RadarSurface,
   RadarSurfaceKind,
   RadarSurfaceNamed,
+  RadarTable,
   RadarThresholdsInput,
   RadarThresholdsState,
   RadarWebhook,
   RadarWebhookType,
 } from "./types.js";
+
+export { looksOpaque } from "./opaque.js";
 
 /**
  * Overwing Radar: watches shared stores (a cache, a queue, a bucket, a place keys are kept) for agents
@@ -65,9 +73,17 @@ export class Radar {
   /**
    * Events sent this month against the allowance, monitoring, what is on sale, the limits of one request,
    * and the connectors that have ever delivered, with whether each has gone quiet (`connectors`, `feed_watch`).
+   *
+   * `{ compact: true }` asks for the same answer in fewer bytes, as the four other reader calls take it
+   * (`listIncidents`, `getIncident`, `listResponses`, `listSurfaces`): a list of objects is a table,
+   * `{ cols, rows }`, which `rowsToObjects` turns back into objects, and a field that is null or empty is
+   * left out, so absent means what null or empty means in the full answer. Without it nothing changes.
    */
-  status(): Promise<RadarStatus> {
-    return this.request("GET", "/api/v1/swarm");
+  status(options?: { compact?: false }): Promise<RadarStatus>;
+  status(options: { compact: true }): Promise<RadarCompactStatus>;
+  status(options: { compact?: boolean }): Promise<RadarStatus | RadarCompactStatus>;
+  status(options: { compact?: boolean } = {}): Promise<RadarStatus | RadarCompactStatus> {
+    return this.request("GET", `/api/v1/swarm${compactQuery(options)}`);
   }
 
   /**
@@ -100,9 +116,15 @@ export class Radar {
     });
   }
 
-  /** The surfaces this account has events for or has named, with what each saw in the last day. */
-  listSurfaces(): Promise<{ surfaces: RadarSurface[] }> {
-    return this.request("GET", "/api/v1/swarm/surfaces");
+  /**
+   * The surfaces this account has events for or has named, with what each saw in the last day.
+   * `{ compact: true }` gives them as a table (see `status`), and leaves `surfaces` out when there is none.
+   */
+  listSurfaces(options?: { compact?: false }): Promise<{ surfaces: RadarSurface[] }>;
+  listSurfaces(options: { compact: true }): Promise<RadarCompactSurfaces>;
+  listSurfaces(options: { compact?: boolean }): Promise<{ surfaces: RadarSurface[] } | RadarCompactSurfaces>;
+  listSurfaces(options: { compact?: boolean } = {}): Promise<{ surfaces: RadarSurface[] } | RadarCompactSurfaces> {
+    return this.request("GET", `/api/v1/swarm/surfaces${compactQuery(options)}`);
   }
 
   /**
@@ -146,9 +168,18 @@ export class Radar {
     return this.request("DELETE", `/api/v1/swarm/decoys/${encodeURIComponent(decoyId)}`);
   }
 
-  /** Incidents, the most recently active first. `limit` is 1 to 200, default 50. A fire drill's incidents are not listed here. */
-  listIncidents(filter: { status?: "open" | "closed"; limit?: number } = {}): Promise<{ incidents: RadarIncidentSummary[] }> {
-    return this.request("GET", `/api/v1/swarm/incidents${query({ status: filter.status, limit: filter.limit })}`);
+  /**
+   * Incidents, the most recently active first. `limit` is 1 to 200, default 50. A fire drill's incidents are not listed here.
+   *
+   * `compact: true` gives them as a table (see `status`) and leaves out of each what the incident's own
+   * route gives, saying which fields once, in `omitted`. An incident's id, status and severity, and its
+   * `recommended_actions` when it has any, are never left out. With no incident the answer is empty.
+   */
+  listIncidents(filter?: { status?: "open" | "closed"; limit?: number; compact?: false }): Promise<{ incidents: RadarIncidentSummary[] }>;
+  listIncidents(filter: { status?: "open" | "closed"; limit?: number; compact: true }): Promise<RadarCompactIncidents>;
+  listIncidents(filter: { status?: "open" | "closed"; limit?: number; compact?: boolean }): Promise<{ incidents: RadarIncidentSummary[] } | RadarCompactIncidents>;
+  listIncidents(filter: { status?: "open" | "closed"; limit?: number; compact?: boolean } = {}): Promise<{ incidents: RadarIncidentSummary[] } | RadarCompactIncidents> {
+    return this.request("GET", `/api/v1/swarm/incidents${query({ status: filter.status, limit: filter.limit, format: filter.compact ? "compact" : undefined })}`);
   }
 
   /**
@@ -156,9 +187,15 @@ export class Radar {
    * targets as well as offenders: its `flags` say which (`RadarEvidenceFlag`). Its `recommended_actions` are
    * suggestions for the people who run the account: report them, and carry one out only when a person, or
    * the account's own written response policy, says so.
+   *
+   * `{ compact: true }` gives its lists of objects (`recommended_actions`, `responses`, `evidence`,
+   * `timeline`) as tables (see `status`). Its id, status and severity are always there.
    */
-  getIncident(incidentId: string): Promise<RadarIncidentDetail> {
-    return this.request("GET", `/api/v1/swarm/incidents/${encodeURIComponent(incidentId)}`);
+  getIncident(incidentId: string, options?: { compact?: false }): Promise<RadarIncidentDetail>;
+  getIncident(incidentId: string, options: { compact: true }): Promise<RadarCompactIncident>;
+  getIncident(incidentId: string, options: { compact?: boolean }): Promise<RadarIncidentDetail | RadarCompactIncident>;
+  getIncident(incidentId: string, options: { compact?: boolean } = {}): Promise<RadarIncidentDetail | RadarCompactIncident> {
+    return this.request("GET", `/api/v1/swarm/incidents/${encodeURIComponent(incidentId)}${compactQuery(options)}`);
   }
 
   /** Close an incident once it is dealt with. New evidence later opens a new one. Throws OverwingError with status 404 when it is not open. */
@@ -166,9 +203,15 @@ export class Radar {
     return this.request("POST", `/api/v1/swarm/incidents/${encodeURIComponent(incidentId)}/close`);
   }
 
-  /** What your own responder reported doing about an incident, and the seconds from the incident opening to the first action carried out. */
-  listResponses(incidentId: string): Promise<RadarResponses> {
-    return this.request("GET", `/api/v1/swarm/incidents/${encodeURIComponent(incidentId)}/responses`);
+  /**
+   * What your own responder reported doing about an incident, and the seconds from the incident opening to the first action carried out.
+   * `{ compact: true }` gives the reports as a table (see `status`), and leaves `responses` out while there is none.
+   */
+  listResponses(incidentId: string, options?: { compact?: false }): Promise<RadarResponses>;
+  listResponses(incidentId: string, options: { compact: true }): Promise<RadarCompactResponses>;
+  listResponses(incidentId: string, options: { compact?: boolean }): Promise<RadarResponses | RadarCompactResponses>;
+  listResponses(incidentId: string, options: { compact?: boolean } = {}): Promise<RadarResponses | RadarCompactResponses> {
+    return this.request("GET", `/api/v1/swarm/incidents/${encodeURIComponent(incidentId)}/responses${compactQuery(options)}`);
   }
 
   /**
@@ -287,6 +330,42 @@ export class Radar {
     }
     return this.http.request<T>(method, path, init);
   }
+}
+
+/** `?format=compact` when a reader call asked for the compact answer. Without it the request is what it always was. */
+const compactQuery = (options: { compact?: boolean }): string => query({ format: options.compact ? "compact" : undefined });
+
+type Obj = Record<string, unknown>;
+const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+/** What a compact answer leaves out: null, an empty list, an empty object. Not false, not zero, not an empty string: those say something. */
+const holdsNothing = (v: unknown): boolean => v === null || v === undefined || (Array.isArray(v) && v.length === 0) || (isObj(v) && Object.keys(v).length === 0);
+const isTable = (v: unknown): v is RadarTable => isObj(v) && Object.keys(v).length === 2 && Array.isArray(v.cols) && v.cols.every((c) => typeof c === "string") && Array.isArray(v.rows) && v.rows.every((r) => Array.isArray(r));
+
+/** Every table as the list of objects it was made from, each with the fields that hold something. As the API's own `expand` does it. */
+function expand(value: unknown): unknown {
+  if (isTable(value)) return value.rows.map((row) => Object.fromEntries(value.cols.map((c, i) => [c, expand(row[i] ?? null)] as const).filter(([, v]) => !holdsNothing(v))));
+  if (Array.isArray(value)) return value.map(expand);
+  if (isObj(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, expand(v)]));
+  return value;
+}
+
+/**
+ * A table of a compact answer (`{ cols, rows }`) as the list of objects it was made from: one object for
+ * each row, a field for each name in `cols`. A table inside a row (an incident's `recommended_actions`)
+ * becomes a list of objects too. A place a row holds as null is left out of its object, so in what comes
+ * back absent means what null or empty means in the full answer.
+ *
+ * A compact answer leaves out a list with nothing in it, so a table that is absent is no objects:
+ * `rowsToObjects(answer.incidents)` is `[]` when there is no incident.
+ *
+ *   const answer = await radar.listIncidents({ status: "open", compact: true });
+ *   for (const incident of rowsToObjects<RadarCompactIncidentRow>(answer.incidents)) incident.severity;
+ *
+ * The type of a row is yours to name, and is not checked: `RadarCompactIncidentRow`, or `RadarRow<T>` of
+ * the full answer's item. Without one a row is a `Record<string, unknown>`.
+ */
+export function rowsToObjects<Row extends object = Record<string, unknown>>(table: RadarTable | null | undefined): Row[] {
+  return isTable(table) ? (expand(table) as Row[]) : [];
 }
 
 const encoder = new TextEncoder();

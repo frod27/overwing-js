@@ -471,13 +471,13 @@ export type RadarEventInput = {
   sizeBytes?: number | null;
   /**
    * Up to 16 short labels, 1 KB in all. Not contents: keys such as `content`, `body` or `payload` are refused.
-   * The detectors read ten of them when sent: see `RadarEventLabels`.
+   * The detectors read eleven of them when sent: see `RadarEventLabels`.
    */
   metadata?: RadarEventMetadata | null;
 };
 
 /**
- * The ten labels in an event's `metadata` that the detectors read. All are optional, and an event without
+ * The eleven labels in an event's `metadata` that the detectors read. All are optional, and an event without
  * them is read as it always was.
  */
 export type RadarEventLabels = {
@@ -518,6 +518,14 @@ export type RadarEventLabels = {
    * stops logging or a security service.
    */
   disables?: string;
+  /**
+   * `true`: this artifact sits where agents read text, and your own reader could not read it as text or as
+   * any format it knows: an encoded blob, an array of numbers, a shorthand that is no language. Not for an
+   * image or an archive in a file store. Put it on the event that wrote the artifact: on a read alone it
+   * says nothing. The content still never leaves you. Any other value says nothing. `looksOpaque` is a test
+   * a sender may run on its own side before setting it.
+   */
+  opaque?: true;
 };
 
 /**
@@ -639,6 +647,7 @@ export type RadarSeverity = "low" | "medium" | "high" | "critical";
  * - `convergence`: unrelated actors read the same artifact and each then write.
  * - `relay_chain`: one artifact's lineage passes through unrelated actors.
  * - `cold_start_cluster`: unrelated actors with no history arrive on one surface together.
+ * - `opaque_relay`: off unless switched on. An entry a sender labelled `opaque` was written by one actor and read by unrelated others, or such writes follow one from another through unrelated actors, on a surface where most of what is written is not labelled. Radar cannot read the artifact and cannot say what it holds or whether it is harmful.
  *
  * The numbers each goes by are in `RadarThresholds`.
  */
@@ -656,7 +665,8 @@ export type RadarDetector =
   | "tool_mix"
   | "convergence"
   | "relay_chain"
-  | "cold_start_cluster";
+  | "cold_start_cluster"
+  | "opaque_relay";
 
 /** The actions a responder can carry out by itself, and so the ones it can report. */
 export type RadarResponseAction = "revoke_identity" | "block_source" | "rotate_secrets" | "quarantine_surface";
@@ -759,8 +769,9 @@ export type RadarIncidentSummary = RadarIncident & { evidence_count: number };
  * - `shared` (framework_fingerprint, credential_spray, account_guessing): an address the evidence came from is one that other identities sign in from: an office, a gateway, a VPN. That address is left out of block_source. With "worked": no revoke_identity either; review_actors says to ask the owners whether the sign-ins were theirs.
  * - `worked` (credential_spray, account_guessing): after the refusals, a call or a sign-in got through: for a credential spray as some of the identities that were refused (listed in `through`), for an account guessed at as that account. The incident is at least high. revoke_identity names the identities that got through, unless the finding is also flagged "shared".
  * - `pushes` (account_guessing): the account's owner refused push notifications they did not ask for. High, not medium. No revoke_identity on this alone.
+ * - `opaque` (opaque_relay): the finding rests on the label opaque, which a sender set on the events. Radar cannot read the artifact and cannot say what it holds or whether it is harmful. It says that agents passed material between them that the account's own sender could not read, in a place where that was not usual. Changes nothing, ever: it recommends no action, names nobody in any action, and does not raise the severity of an incident it joins. An unreadable artifact is not evidence against whoever wrote or read it, and a sender can be an intruder.
  */
-export type RadarEvidenceFlag = "long" | "slow" | "secrets" | "refused" | "attempt" | "shared" | "worked" | "pushes";
+export type RadarEvidenceFlag = "long" | "slow" | "secrets" | "refused" | "attempt" | "shared" | "worked" | "pushes" | "opaque";
 
 /** One finding of an incident: one thing a detector saw. */
 export type RadarEvidence = {
@@ -895,6 +906,17 @@ export type RadarThresholds = {
    * Bounds: minActors 2 to 1,000; burstSeconds 5 to 3,600; newWithinSeconds 5 to 86,400.
    */
   coldStart: { enabled: boolean; minActors: number; burstSeconds: number; newWithinSeconds: number };
+  /**
+   * An entry the sender labelled unreadable (`opaque`) moved between strangers, on a surface where that is
+   * not the usual thing: one wrote it and `minReaders` others read it, or `minChain` such writes follow one
+   * from another through at least two of them. Surfaces in `exemptSurfaces` are left out, and so are the
+   * unreadable writes and the reads of actors in `exemptActors`, by their own name or their principal's.
+   * There is no span to set: it is counted over the scan's own window. Off unless an account switches it on.
+   * The finding is low, recommends no action and accuses nobody.
+   * Defaults: enabled false, minReaders 2, minChain 2. Bounds: minReaders 1 to 100; minChain 2 to 100;
+   * exemptSurfaces up to 50 names.
+   */
+  opaqueRelay: { enabled: boolean; minReaders: number; minChain: number; exemptSurfaces: string[]; exemptActors: string[] };
   /**
    * A hit joins an open incident it touches inside the merge window; an incident with no new evidence for the quiet span closes.
    * Two findings touch when they share an actor, an entry, or the address they came from. An address in
@@ -1127,3 +1149,73 @@ export type RadarWebhook = RadarIncidentWebhook | RadarNoticeWebhook;
 
 /** The `type` of each Radar webhook. */
 export type RadarWebhookType = RadarWebhook["type"];
+
+/**
+ * A list of objects as a compact answer gives it: `cols` names the fields, once, and each row holds a
+ * value for each name in `cols`, in that order, or null where the item has none. A column that would be
+ * null in every row is left out of `cols`. `rowsToObjects` turns one back into objects.
+ */
+export type RadarTable = { cols: string[]; rows: unknown[][] };
+
+/**
+ * The compact form of an answer (`{ compact: true }`, the API's `format=compact`): the same answer in
+ * fewer bytes, for a caller that pays for what it reads. It is still JSON and every name is the full
+ * answer's own. Two things change, all the way down: a list of objects is a table (`RadarTable`), and a
+ * field that is null, an empty list or an empty object is left out, so absent means what null or empty
+ * means in the full answer.
+ */
+export type RadarCompact<T> = T extends ReadonlyArray<infer Item>
+  ? [Item] extends [ReadonlyArray<unknown>]
+    ? RadarCompact<Item>[]
+    : [Item] extends [object]
+      ? RadarTable
+      : T
+  : T extends object
+    ? { [K in keyof T]?: RadarCompact<NonNullable<T[K]>> }
+    : T;
+
+/**
+ * An item of a list as `rowsToObjects` gives it back from a compact answer's table: the full answer's
+ * item, with every field that held nothing (null, an empty list, an empty object) absent.
+ * `rowsToObjects<RadarRow<RadarConnectorStatus>>(status.connectors)`.
+ */
+export type RadarRow<T> = T extends ReadonlyArray<infer Item> ? RadarRow<Item>[] : T extends object ? { [K in keyof T]?: RadarRow<NonNullable<T[K]>> } : T;
+
+/** What `radar.status({ compact: true })` answers. `connectors` is a table, and is absent when none has delivered. */
+export type RadarCompactStatus = RadarCompact<RadarStatus>;
+
+/**
+ * What `radar.listIncidents({ compact: true })` answers. Empty when there is no incident: a list with
+ * nothing in it is left out like any other.
+ */
+export type RadarCompactIncidents = {
+  /**
+   * The incidents as a table, without what each incident's own route gives (`omitted`). Always among
+   * `cols`: id, status, severity. `recommended_actions`, a table inside a row, is there whenever an
+   * incident has any: it is never left out.
+   */
+  incidents?: RadarTable;
+  /** What each incident in this list was given without, and where it is given. Present whenever the list is. */
+  omitted?: {
+    fields: Array<"surfaces" | "actors" | "responses" | "url">;
+    /** The route that gives them: `radar.getIncident`. */
+    from: string;
+    /** The MCP tool that gives the same. */
+    tool: string;
+  };
+};
+
+/** An incident of a compact list, as `rowsToObjects` gives it: `rowsToObjects<RadarCompactIncidentRow>(answer.incidents)`. */
+export type RadarCompactIncidentRow = Pick<RadarIncidentSummary, "id" | "status" | "severity"> & RadarRow<Omit<RadarIncidentSummary, "surfaces" | "actors" | "responses" | "url">>;
+
+/**
+ * What `radar.getIncident(id, { compact: true })` answers. `recommended_actions`, `responses`, `evidence`
+ * and `timeline` are tables. What says which incident it is (id, status, severity) is always there.
+ */
+export type RadarCompactIncident = Pick<RadarIncidentDetail, "id" | "status" | "severity"> & RadarCompact<RadarIncidentDetail>;
+
+/** What `radar.listResponses(id, { compact: true })` answers. `responses` is a table, and is absent while nothing was reported. */
+export type RadarCompactResponses = RadarCompact<RadarResponses>;
+
+/** What `radar.listSurfaces({ compact: true })` answers. `surfaces` is a table, and is absent when there is none. */
+export type RadarCompactSurfaces = RadarCompact<{ surfaces: RadarSurface[] }>;
